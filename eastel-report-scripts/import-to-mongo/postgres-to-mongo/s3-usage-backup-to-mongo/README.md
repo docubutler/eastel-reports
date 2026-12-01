@@ -47,6 +47,27 @@ Other options: `--dry-run` (parse and count, write nothing), `--limit-rows N`,
 `--restart`, `--batch-size`, `--on-conflict`, `--mongo-collection`,
 `--cache-dir`, `--allow-live-collection`.
 
+## Reading the throughput log
+
+Every batch reports where its time went:
+
+```
+rows 286,000 | documents 286,000 (+10,000) | 912 docs/s | batch 11.2s = parse 1.9s + build 2.6s + write 6.7s | last id 185500001
+```
+
+- **parse** — reading the dump and converting the fields (same work as `--dry-run`)
+- **build** — `transform_row` plus constructing the 10,000 upsert statements
+- **write** — BSON encoding, the round trip, and the server doing the upserts
+
+`write` includes encoding, so treat it as "everything after the documents are
+built". `--dry-run` measures `parse` alone, which is the quickest way to tell
+whether a slow load is Python or MongoDB: if `parse` is a small share of `batch`
+and `write` dominates, the bottleneck is Mongo (or the network to it), not the
+parser. The closing summary prints the same split as percentages.
+
+A startup line reports the Mongo topology and write concern, since a sharded
+cluster or `w: majority` changes what throughput to expect.
+
 ## How the load stays resumable
 
 Three independent layers, so a failure costs seconds rather than the run:

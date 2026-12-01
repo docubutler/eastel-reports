@@ -736,6 +736,8 @@ class Writer:
         self._batch: dict[int, dict[str, Any]] = {}
         self.docs_written = 0
         self.last_id: int | None = None
+        self.build_seconds = 0.0
+        self.write_seconds = 0.0
 
     def add(self, row: dict[str, Any]) -> None:
         key = coerce_id(row[self.settings.id_field])
@@ -751,6 +753,7 @@ class Writer:
             return 0
         operator = "$set" if self.settings.on_conflict == "update" else "$setOnInsert"
         source_table = self.label()
+        build_started = time.perf_counter()
         operations = [
             UpdateOne(
                 {self.settings.id_field: key},
@@ -759,10 +762,14 @@ class Writer:
             )
             for key, row in self._batch.items()
         ]
+        self.build_seconds += time.perf_counter() - build_started
+        write_started = time.perf_counter()
         try:
             self.collection.bulk_write(operations, ordered=False)
         except BulkWriteError as exc:
             raise RuntimeError(f"Mongo bulk write failed: {exc.details}") from exc
+        finally:
+            self.write_seconds += time.perf_counter() - write_started
         self.docs_written += len(operations)
         self._batch.clear()
         return len(operations)
@@ -977,11 +984,22 @@ def run_locked(
     )
 
     lines = iter_dump_lines(settings, store, cache)
+    rate_started: float | None = None
+    batch_started = time.perf_counter()
     try:
         for row in iter_rows(lines, settings, ctx, skip_rows, args.limit_rows, "load"):
+            if rate_started is None:
+                # Start the clock at the first loaded row so the download and the
+                # resume skip do not dilute the throughput figure.
+                rate_started = time.perf_counter()
             writer.add(row)
             if writer.pending >= settings.batch_size:
+                flush_started = time.perf_counter()
+                build_before, write_before = writer.build_seconds, writer.write_seconds
                 written = writer.flush()
+                parse_seconds = flush_started - batch_started
+                build_seconds = writer.build_seconds - build_before
+                write_seconds = writer.write_seconds - write_before
                 state.update(
                     rows_seen=ctx.data_rows,
                     docs_written=writer.docs_written,
@@ -990,12 +1008,17 @@ def run_locked(
                     updated_at=datetime.now(timezone.utc),
                 )
                 state_collection.replace_one({"_id": settings.state_key}, state, upsert=True)
-                elapsed = max(time.perf_counter() - started, 1e-9)
+                elapsed = max(time.perf_counter() - rate_started, 1e-9)
                 LOG.info(
-                    "rows %s | documents %s (+%s) | %s docs/s | last id %s",
+                    "rows %s | documents %s (+%s) | %s docs/s | batch %.1fs = "
+                    "parse %.1fs + build %.1fs + write %.1fs | last id %s",
                     f"{ctx.data_rows:,}", f"{writer.docs_written:,}", f"{written:,}",
-                    f"{int(writer.docs_written / elapsed):,}", writer.last_id,
+                    f"{int((writer.docs_written - skip_rows) / elapsed):,}",
+                    parse_seconds + build_seconds + write_seconds,
+                    parse_seconds, build_seconds, write_seconds,
+                    writer.last_id,
                 )
+                batch_started = time.perf_counter()
                 if time.monotonic() - last_refresh > 60:
                     refresh_lock(state_collection, settings, owner)
                     last_refresh = time.monotonic()
@@ -1020,15 +1043,44 @@ def run_locked(
             ensure_usage_indexes(collection, reporting=True)
     state_collection.replace_one({"_id": settings.state_key}, state, upsert=True)
 
-    elapsed = max(time.perf_counter() - started, 1e-9)
+    elapsed = max(time.perf_counter() - (rate_started or started), 1e-9)
+    parse_total = max(elapsed - writer.build_seconds - writer.write_seconds, 0.0)
     LOG.info(
-        "done | rows %s | documents %s | %s rows/s | status %s",
+        "done | rows %s | documents %s | %s docs/s | status %s",
         f"{ctx.data_rows:,}", f"{writer.docs_written:,}",
         f"{int(max(ctx.data_rows - skip_rows, 0) / elapsed):,}", state["status"],
+    )
+    LOG.info(
+        "time split | parse %.1fs (%.0f%%) + build %.1fs (%.0f%%) + write %.1fs (%.0f%%)",
+        parse_total, 100 * parse_total / elapsed,
+        writer.build_seconds, 100 * writer.build_seconds / elapsed,
+        writer.write_seconds, 100 * writer.write_seconds / elapsed,
     )
     if not finished:
         LOG.info("stopped after --limit-rows; re-run without it to continue.")
     return 0
+
+
+def log_mongo_topology(client) -> None:
+    """Log where writes are going and how they are acknowledged."""
+    started = time.perf_counter()
+    try:
+        client.admin.command("ping")
+        latency_ms = (time.perf_counter() - started) * 1000
+        hello = client.admin.command("hello")
+    except Exception as exc:  # noqa: BLE001 - diagnostics must never block the load
+        LOG.warning("could not inspect the Mongo topology: %s", exc)
+        return
+    kind = "mongos (sharded)" if hello.get("msg") == "isdbgrid" else (
+        f"replica set {hello.get('setName')}" if hello.get("setName") else "standalone"
+    )
+    LOG.info(
+        "mongo: %s | hosts %s | ping %.1f ms | write concern %s",
+        kind,
+        ", ".join(hello.get("hosts") or []),
+        latency_ms,
+        client.write_concern.document or {"w": "default"},
+    )
 
 
 def run_load(settings: Settings, store: S3Store, cache: DumpCache, args: argparse.Namespace) -> int:
@@ -1037,6 +1089,7 @@ def run_load(settings: Settings, store: S3Store, cache: DumpCache, args: argpars
 
     client = MongoClient(settings.mongo_uri)
     try:
+        log_mongo_topology(client)
         database = client[settings.mongo_db]
         if settings.mongo_collection in LIVE_COLLECTIONS and not settings.allow_live_collection:
             LOG.error(
