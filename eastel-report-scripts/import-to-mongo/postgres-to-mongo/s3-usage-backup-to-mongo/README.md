@@ -1,0 +1,149 @@
+# s3-usage-backup-to-mongo
+
+Loads the `pg_dump` backup of a rolled-over usage table from S3 into its own
+MongoDB collection, with the same document schema as `usage_logs`.
+
+Built for the pre-October usage data archived as:
+
+```bash
+pg_dump -h <host> -U anchor_readonly -d anchor_iot \
+        -t public.iot_portal_tb_usage_log_old20260930 \
+  | gzip | aws s3 cp - s3://anchor-prod-ap-southeast-5/iot_portal_tb_usage_log.sql.gz
+```
+
+That is **plain-text SQL**, not the repo's split-CSV export: a `CREATE TABLE`
+block (which supplies the column names and types) followed by a
+`COPY ... FROM stdin;` block holding the rows. The loader reads the types from the
+dump, so nothing about the table is hardcoded.
+
+## Run
+
+```powershell
+pip install -r requirements.txt
+Copy-Item config-sample.yml config.yml     # then fill in mongo.uri
+```
+
+1. **Inspect** — header, columns, types and three sample documents. No writes,
+   and it works from the local cache when one exists.
+
+   ```powershell
+   py .\load_usage_dump_to_mongo.py --inspect
+   ```
+
+2. **Load.**
+
+   ```powershell
+   py .\load_usage_dump_to_mongo.py
+   ```
+
+3. **Check.**
+
+   ```powershell
+   py .\load_usage_dump_to_mongo.py --status
+   py .\load_usage_dump_to_mongo.py --verify
+   ```
+
+Other options: `--dry-run` (parse and count, write nothing), `--limit-rows N`,
+`--restart`, `--batch-size`, `--on-conflict`, `--mongo-collection`,
+`--cache-dir`, `--allow-live-collection`.
+
+## How the load stays resumable
+
+Three independent layers, so a failure costs seconds rather than the run:
+
+| Layer | What it protects | After a crash |
+|---|---|---|
+| Download into `source.sql.gz.part`, continuing with an HTTP `Range` request | the 6 GB transfer | resumes at the last received byte |
+| The finished `.part` is kept as `source.sql.gz` | all future reads | later runs are local, no network |
+| A checkpoint in Mongo after every batch (`rows_seen`, `docs_written`) | the load progress | skips those rows and continues |
+
+Re-playing a batch is harmless: every write is an upsert on the unique
+`usage_log_id` index, so sending the same row twice produces one document.
+
+Because a gzip stream cannot be seeked, a run that resumes re-reads the local file
+from the start and counts lines until the checkpoint. That is a fast line loop —
+no type conversion, no transform, no Mongo traffic — so it costs seconds per GB,
+not a re-download.
+
+The first run streams and loads at the same time (`load.stream: true`), while the
+same bytes are written to the cache (`load.tee: true`). Set `tee: false` for a
+pure stream with no local copy — retries then need the full download again. Set
+`stream: false` to download completely before loading.
+
+## Progress and state
+
+`usage_s3_load_state`, one document per `s3://bucket/key -> db.collection`:
+
+```
+rows_seen       rows read from the dump (the resume cursor)
+docs_written    documents sent to Mongo (distinct ids)
+batches         committed batches
+last_id         last usage_log_id written
+status          running | completed
+source.etag     the object this progress belongs to
+```
+
+If the source object is replaced, the stored `etag`/`size` no longer match and the
+loader refuses to resume until `--restart` — that is deliberate, because a
+different object means different rows.
+
+A lock document (`lock::<state key>`) prevents two loaders from writing at once.
+It expires after `load.lock_timeout_seconds`, so a killed run does not block the
+next one forever.
+
+## Upsert behaviour
+
+`load.on_conflict`:
+
+- `update` (default) — `$set` the whole document, so an existing
+  `usage_log_id` is overwritten.
+- `ignore` — `$setOnInsert`, so an existing document is left untouched.
+
+The target collection is created if it does not exist. The unique
+`uq_usage_log_id` index is created before loading (upserts depend on it), and the
+remaining reporting indexes are built after the load finishes
+(`load.indexes_after_load: after`), which is much faster than maintaining them
+during the insert.
+
+## Document shape
+
+Rows are converted exactly as `psycopg` would: `numeric` -> `Decimal` ->
+`Decimal128`, integers -> `int`, `timestamp` -> BSON date, NULL -> missing/null.
+`usage_document.transform_row` then adds the `derived` block and `sync_metadata`,
+the same function the live sync uses, so the loaded documents are interchangeable
+with `usage_logs` ones. `sync_metadata.source_table` comes from `load.source_table`
+(default: the table name in the dump, `iot_portal_tb_usage_log_old20260930`).
+
+## Things to know
+
+- **Reports query `usage_logs` by name.** They will not see the new collection
+  until they use `$unionWith`, or you create a view:
+
+  ```js
+  db.createView("usage_logs_all", "usage_logs", [
+    { $unionWith: { coll: "usage_logs_pre_20261001" } }
+  ])
+  ```
+
+- **Renaming the collection later** is a config change plus a re-load, or a
+  server-side `db.usage_logs_pre_20261001.renameCollection("<new name>")`.
+  The checkpoint includes the collection name, so a new name starts a fresh load.
+- **Writes into `usage_logs` are refused** unless `--allow-live-collection` is
+  passed.
+- **Dumps made with `--inserts`** (no `COPY` block) are rejected rather than
+  guessed at, and the custom/archive format (`PGDMP`, i.e. `pg_dump -Fc`) is
+  rejected too — this loader only reads plain-text dumps.
+- **Load speed** is bounded by Mongo write throughput: a few thousand documents
+  per second, so account for a multi-hour run on hundreds of millions of rows.
+- **Read the cache before deleting it.** Without `source.sql.gz`, a re-run has to
+  download the object again.
+
+## Tests
+
+```powershell
+python -m pytest tests -q
+```
+
+They cover COPY escaping and NULL handling, type coercion, the derived block
+matching the live schema, resume-from-checkpoint, `ignore` mode, and the refusal
+paths (changed object, `--inserts` dump, truncated COPY block).

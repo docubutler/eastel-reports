@@ -12,6 +12,9 @@ This folder groups the PostgreSQL-to-Mongo sync flows by domain.
   One-off repair/backfill tool for `usage_logs`.
 - `request-log-backfill`
   One-off repair/backfill tool for `request_logs`.
+- `s3-usage-backup-to-mongo`
+  Loads a `pg_dump`-to-S3 backup of a rolled-over usage table into its own Mongo
+  collection (schema-identical to `usage_logs`), resumably.
 
 Each subfolder is intended to be runnable on its own and keeps its own:
 

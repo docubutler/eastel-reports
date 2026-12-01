@@ -12,6 +12,33 @@ DEFAULT_STATE_COLLECTION = "usage_log_sync_state"
 DEFAULT_CONFIG_PATH = Path(__file__).with_name("config.yml")
 REDUNDANT_INDEX_NAMES = ("ix_session_id", "ix_msisdn_usage_start_time")
 
+# The usage reporting indexes. uq_usage_log_id is the upsert key every writer
+# relies on, so it must exist before documents are loaded.
+USAGE_INDEXES = (
+    ("uq_usage_log_id", [("usage_log_id", ASCENDING)], {"unique": True}),
+    ("ix_rat_type_usage_start_time", [("rat_type", ASCENDING), ("usage_start_time", ASCENDING)], {}),
+    (
+        "ix_rat_type_direction_usage_start_time",
+        [("rat_type", ASCENDING), ("service_type_sub_cd", ASCENDING), ("usage_start_time", ASCENDING)],
+        {},
+    ),
+    (
+        "ix_rat_type_roaming_destination_usage_start_time",
+        [("rat_type", ASCENDING), ("roaming_destination_id", ASCENDING), ("usage_start_time", ASCENDING)],
+        {},
+    ),
+    ("ix_opposite_number_usage_start_time", [("opposite_number", ASCENDING), ("usage_start_time", ASCENDING)], {}),
+    (
+        "ix_rat_type_rating_group_usage_start_time",
+        [("rat_type", ASCENDING), ("rating_group", ASCENDING), ("usage_start_time", ASCENDING)],
+        {},
+    ),
+    ("ix_roaming_mccmnc_usage_start_time", [("roaming_mccmnc", ASCENDING), ("usage_start_time", ASCENDING)], {}),
+    ("ix_customer_id_usage_start_time", [("customer_id", ASCENDING), ("usage_start_time", ASCENDING)], {}),
+    ("ix_sim_id_usage_start_time", [("sim_id", ASCENDING), ("usage_start_time", ASCENDING)], {}),
+)
+
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -137,6 +164,14 @@ def drop_redundant_indexes(collection) -> list[str]:
     return dropped_indexes
 
 
+def ensure_usage_indexes(collection) -> list[str]:
+    """Create every usage reporting index. Idempotent; returns the index names."""
+    return [
+        collection.create_index(keys, name=name, **options)
+        for name, keys, options in USAGE_INDEXES
+    ]
+
+
 def main() -> None:
     args = parse_args()
     config = load_config(args.config)
@@ -172,75 +207,8 @@ def main() -> None:
         state_collection = ensure_collection(db, state_collection_name)
         dropped_indexes = drop_incompatible_unique_indexes(usage_collection)
         dropped_redundant_indexes = drop_redundant_indexes(usage_collection)
+        created_indexes = ensure_usage_indexes(usage_collection)
 
-        created_indexes = []
-        created_indexes.append(
-            usage_collection.create_index(
-                [("usage_log_id", ASCENDING)],
-                name="uq_usage_log_id",
-                unique=True,
-            )
-        )
-        created_indexes.append(
-            usage_collection.create_index(
-                [("rat_type", ASCENDING), ("usage_start_time", ASCENDING)],
-                name="ix_rat_type_usage_start_time",
-            )
-        )
-        created_indexes.append(
-            usage_collection.create_index(
-                [
-                    ("rat_type", ASCENDING),
-                    ("service_type_sub_cd", ASCENDING),
-                    ("usage_start_time", ASCENDING),
-                ],
-                name="ix_rat_type_direction_usage_start_time",
-            )
-        )
-        created_indexes.append(
-            usage_collection.create_index(
-                [
-                    ("rat_type", ASCENDING),
-                    ("roaming_destination_id", ASCENDING),
-                    ("usage_start_time", ASCENDING),
-                ],
-                name="ix_rat_type_roaming_destination_usage_start_time",
-            )
-        )
-        created_indexes.append(
-            usage_collection.create_index(
-                [("opposite_number", ASCENDING), ("usage_start_time", ASCENDING)],
-                name="ix_opposite_number_usage_start_time",
-            )
-        )
-        created_indexes.append(
-            usage_collection.create_index(
-                [
-                    ("rat_type", ASCENDING),
-                    ("rating_group", ASCENDING),
-                    ("usage_start_time", ASCENDING),
-                ],
-                name="ix_rat_type_rating_group_usage_start_time",
-            )
-        )
-        created_indexes.append(
-            usage_collection.create_index(
-                [("roaming_mccmnc", ASCENDING), ("usage_start_time", ASCENDING)],
-                name="ix_roaming_mccmnc_usage_start_time",
-            )
-        )
-        created_indexes.append(
-            usage_collection.create_index(
-                [("customer_id", ASCENDING), ("usage_start_time", ASCENDING)],
-                name="ix_customer_id_usage_start_time",
-            )
-        )
-        created_indexes.append(
-            usage_collection.create_index(
-                [("sim_id", ASCENDING), ("usage_start_time", ASCENDING)],
-                name="ix_sim_id_usage_start_time",
-            )
-        )
         print("Mongo usage collection is ready.")
         if dropped_indexes:
             print("Dropped incompatible unique indexes:")

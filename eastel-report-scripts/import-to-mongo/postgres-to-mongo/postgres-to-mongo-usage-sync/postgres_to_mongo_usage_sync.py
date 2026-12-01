@@ -6,17 +6,23 @@ import sys
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import psycopg
 import yaml
-from bson.decimal128 import Decimal128
 from psycopg import sql
 from psycopg.rows import dict_row
 from pymongo import MongoClient, ReturnDocument, UpdateOne
 from pymongo.errors import BulkWriteError, DuplicateKeyError
+
+from usage_document import (  # noqa: F401  re-exported for backfill_usage_logs
+    classify_number_type,
+    classify_roaming_status,
+    classify_service,
+    normalize_value,
+    transform_row,
+)
 
 
 DEFAULT_SOURCE_TABLE = "iot_portal_tb_usage_log_rep"
@@ -224,56 +230,6 @@ def get_usage_state_collection_name(config: dict[str, Any], default: str) -> str
         if value not in (None, ""):
             return str(value)
     return default
-
-
-def classify_service(row: dict[str, Any]) -> str:
-    rat_type = row.get("rat_type")
-    direction = row.get("service_type_sub_cd")
-    rating_group = row.get("rating_group")
-
-    if rat_type == "VO" or direction in {"MO", "MT"}:
-        return "VOICE"
-    if rat_type == "SM" or rating_group == "SM":
-        return "SMS"
-    if rat_type in {"4G", "5G"}:
-        return "DATA"
-    return "UNKNOWN"
-
-
-def classify_roaming_status(roaming_destination_id: Any) -> str | None:
-    if roaming_destination_id is None:
-        return None
-    return "NON_ROAMING" if roaming_destination_id == 87 else "ROAMING"
-
-
-def classify_number_type(opposite_number: Any) -> str | None:
-    if not opposite_number:
-        return None
-    text = str(opposite_number)
-    return "MY" if text.startswith("60") else "NON_MY"
-
-
-def normalize_value(value: Any) -> Any:
-    if isinstance(value, Decimal):
-        return Decimal128(str(value))
-    return value
-
-
-def transform_row(row: dict[str, Any], source_table: str) -> dict[str, Any]:
-    doc = {key: normalize_value(value) for key, value in row.items()}
-
-    doc["derived"] = {
-        "service_type": classify_service(row),
-        "roaming_status": classify_roaming_status(row.get("roaming_destination_id")),
-        "opposite_number_type": classify_number_type(row.get("opposite_number")),
-        "is_billable": bool((row.get("act_usage_unit") or 0) > 0),
-        "rat_family": row.get("rat_type"),
-    }
-    doc["sync_metadata"] = {
-        "source_table": source_table,
-        "synced_at": datetime.now(timezone.utc),
-    }
-    return doc
 
 
 def get_state_key(source_table: str, mongo_collection: str, label: str | None = None) -> str:

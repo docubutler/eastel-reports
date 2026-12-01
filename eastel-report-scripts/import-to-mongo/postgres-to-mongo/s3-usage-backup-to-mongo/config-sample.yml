@@ -1,0 +1,60 @@
+# AWS credentials come from the normal boto3 chain (env vars, ~/.aws/credentials
+# profile, or an instance/task role). Nothing secret belongs in this file.
+s3:
+  bucket: "anchor-prod-ap-southeast-5"
+  key: "iot_portal_tb_usage_log.sql.gz"
+  region: "ap-southeast-5"
+  profile: ""
+  # Leave blank for AWS. Set for MinIO / LocalStack / a gateway.
+  endpoint_url: ""
+
+mongo:
+  uri: ""
+  database: "eastel-data"
+  # Any name works; renaming later just means loading again into the new name.
+  collection: "usage_logs_pre_20261001"
+  state_collection: "usage_s3_load_state"
+
+load:
+  # Where the downloaded .sql.gz is kept so retries are local reads.
+  # Roughly the object size (6 GB here) plus nothing else.
+  cache_dir: "D:\\eastel-usage-load-cache"
+
+  # stream: parse while the first download is still arriving.
+  # tee:    keep the downloaded bytes, so the next run needs no network.
+  stream: true
+  tee: true
+
+  # update -> overwrite an existing document with the same usage_log_id ($set)
+  # ignore -> keep the existing document untouched          ($setOnInsert)
+  on_conflict: "update"
+
+  batch_size: 2000
+  id_field: "usage_log_id"
+
+  # Written to sync_metadata.source_table. Blank = the table name from the dump.
+  source_table: "iot_portal_tb_usage_log_old20260930"
+
+  # Only needed when the dump holds more than one table's COPY blocks.
+  source_table_filter: ""
+
+  # Columns whose type the CREATE TABLE block does not declare. Normally empty.
+  column_types: {}
+
+  # true -> fail on an unrecognised PostgreSQL type instead of storing it as text.
+  strict_types: false
+
+  # after -> build the reporting indexes once the load finishes (unique
+  #          usage_log_id exists from the start, so upserts are still exact).
+  # before | none
+  indexes_after_load: "after"
+
+  # Refuse to write into usage_logs unless this is set.
+  allow_live_collection: false
+
+  lock_timeout_seconds: 3600
+  progress_every_rows: 100000
+  encoding: "utf-8"
+
+logging:
+  level: "INFO"
