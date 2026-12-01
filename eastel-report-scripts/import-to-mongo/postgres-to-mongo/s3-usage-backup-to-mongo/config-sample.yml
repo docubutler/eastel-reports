@@ -29,7 +29,7 @@ load:
   # ignore -> keep the existing document untouched          ($setOnInsert)
   on_conflict: "update"
 
-  batch_size: 2000
+  batch_size: 5000
   id_field: "usage_log_id"
 
   # Written to sync_metadata.source_table. Blank = the table name from the dump.
@@ -44,9 +44,10 @@ load:
   # true -> fail on an unrecognised PostgreSQL type instead of storing it as text.
   strict_types: false
 
-  # after -> build the reporting indexes once the load finishes (unique
-  #          usage_log_id exists from the start, so upserts are still exact).
-  # before | none
+  # after -> create uq_usage_log_id up front (the upsert key) and build the 8
+  #          reporting indexes once the load finishes. Fastest for a bulk load.
+  # before -> create every index before loading.
+  # none   -> never create the reporting indexes (the upsert key is still made).
   indexes_after_load: "after"
 
   # Refuse to write into usage_logs unless this is set.

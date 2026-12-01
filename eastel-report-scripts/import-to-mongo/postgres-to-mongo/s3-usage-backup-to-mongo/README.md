@@ -100,10 +100,12 @@ next one forever.
 - `ignore` — `$setOnInsert`, so an existing document is left untouched.
 
 The target collection is created if it does not exist. The unique
-`uq_usage_log_id` index is created before loading (upserts depend on it), and the
-remaining reporting indexes are built after the load finishes
+`uq_usage_log_id` index is created **before** loading — upserts depend on it, and
+without it every upsert scans the whole collection, which makes load time grow
+quadratically. The remaining reporting indexes are built after the load finishes
 (`load.indexes_after_load: after`), which is much faster than maintaining them
-during the insert.
+during the insert. Set it to `before` to create all indexes up front, or `none` to
+skip the reporting indexes entirely.
 
 ## Document shape
 

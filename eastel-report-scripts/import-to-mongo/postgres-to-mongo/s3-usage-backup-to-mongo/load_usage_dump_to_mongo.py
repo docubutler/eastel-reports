@@ -52,7 +52,7 @@ DEFAULT_CONFIG_PATH = Path(__file__).with_name("config.yml")
 DEFAULT_MONGO_DB = "eastel-data"
 DEFAULT_MONGO_COLLECTION = "usage_logs_pre_20261001"
 DEFAULT_STATE_COLLECTION = "usage_s3_load_state"
-DEFAULT_BATCH_SIZE = 2000
+DEFAULT_BATCH_SIZE = 5000
 DEFAULT_PROGRESS_EVERY_ROWS = 100000
 DEFAULT_LOCK_TIMEOUT_SECONDS = 3600
 DEFAULT_CACHE_DIR_NAME = "usage-dump-cache"
@@ -221,6 +221,8 @@ class Settings:
         self.column_types = {str(key): str(value) for key, value in column_types.items()}
         self.strict_types = bool(load.get("strict_types", False))
         self.indexes_after_load = str(load.get("indexes_after_load", "after")).strip().lower()
+        if self.indexes_after_load not in {"after", "before", "none"}:
+            raise ValueError("load.indexes_after_load must be 'after', 'before' or 'none'.")
         self.allow_live_collection = bool(
             args.allow_live_collection or load.get("allow_live_collection", False)
         )
@@ -933,8 +935,14 @@ def run_locked(
     owner: str,
 ) -> int:
     collection = ensure_collection(database, settings.mongo_collection)
-    if settings.indexes_after_load != "after":
-        ensure_usage_indexes(collection)
+    if settings.indexes_after_load == "before":
+        created = ensure_usage_indexes(collection, reporting=True)
+        LOG.info("indexes created before the load: %s", ", ".join(created))
+    else:
+        # The unique usage_log_id index must exist before the first write: an
+        # upsert without it scans the whole collection, so the load is quadratic.
+        unique_indexes = ensure_usage_indexes(collection, reporting=False)
+        LOG.info("upsert key ready: %s", ", ".join(unique_indexes))
 
     state = None if args.restart else state_collection.find_one({"_id": settings.state_key})
     if state and not state_is_usable(state, settings, store):
@@ -1009,7 +1017,7 @@ def run_locked(
         state["completed_at"] = datetime.now(timezone.utc)
         if settings.indexes_after_load == "after":
             LOG.info("building the usage reporting indexes")
-            ensure_usage_indexes(collection)
+            ensure_usage_indexes(collection, reporting=True)
     state_collection.replace_one({"_id": settings.state_key}, state, upsert=True)
 
     elapsed = max(time.perf_counter() - started, 1e-9)

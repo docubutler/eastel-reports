@@ -12,10 +12,16 @@ DEFAULT_STATE_COLLECTION = "usage_log_sync_state"
 DEFAULT_CONFIG_PATH = Path(__file__).with_name("config.yml")
 REDUNDANT_INDEX_NAMES = ("ix_session_id", "ix_msisdn_usage_start_time")
 
-# The usage reporting indexes. uq_usage_log_id is the upsert key every writer
-# relies on, so it must exist before documents are loaded.
-USAGE_INDEXES = (
+# The upsert key every writer relies on. It must exist before any document is
+# written: without it each upsert is a collection scan, so load time grows
+# quadratically with the number of documents already present.
+USAGE_UNIQUE_INDEXES = (
     ("uq_usage_log_id", [("usage_log_id", ASCENDING)], {"unique": True}),
+)
+
+# Reporting indexes. Expensive to maintain per insert, so bulk loads build them
+# once at the end.
+USAGE_REPORTING_INDEXES = (
     ("ix_rat_type_usage_start_time", [("rat_type", ASCENDING), ("usage_start_time", ASCENDING)], {}),
     (
         "ix_rat_type_direction_usage_start_time",
@@ -37,6 +43,8 @@ USAGE_INDEXES = (
     ("ix_customer_id_usage_start_time", [("customer_id", ASCENDING), ("usage_start_time", ASCENDING)], {}),
     ("ix_sim_id_usage_start_time", [("sim_id", ASCENDING), ("usage_start_time", ASCENDING)], {}),
 )
+
+USAGE_INDEXES = USAGE_UNIQUE_INDEXES + USAGE_REPORTING_INDEXES
 
 
 
@@ -164,11 +172,17 @@ def drop_redundant_indexes(collection) -> list[str]:
     return dropped_indexes
 
 
-def ensure_usage_indexes(collection) -> list[str]:
-    """Create every usage reporting index. Idempotent; returns the index names."""
+def ensure_usage_indexes(collection, reporting: bool = True) -> list[str]:
+    """Create the usage indexes. Idempotent; returns the index names.
+
+    The unique usage_log_id index is the upsert key, so it is always created.
+    ``reporting=False`` skips the secondary indexes, which is what a bulk load
+    wants: build them once at the end instead of maintaining them per insert.
+    """
+    definitions = USAGE_INDEXES if reporting else USAGE_UNIQUE_INDEXES
     return [
         collection.create_index(keys, name=name, **options)
-        for name, keys, options in USAGE_INDEXES
+        for name, keys, options in definitions
     ]
 
 

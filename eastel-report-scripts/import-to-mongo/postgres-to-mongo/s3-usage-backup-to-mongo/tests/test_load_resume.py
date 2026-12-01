@@ -79,15 +79,18 @@ class FakeCollection:
         self.docs: dict = {}
         self.operations: list = []
         self.indexes: list = []
+        self.events: list = []
 
     def create_index(self, keys, name=None, **options):
         self.indexes.append((name, tuple(keys), options))
+        self.events.append(("index", name))
         return name
 
     def count_documents(self, _filter) -> int:
         return len(self.docs)
 
     def bulk_write(self, operations, ordered=False):
+        self.events.append(("write", len(operations)))
         for operation in operations:
             self.operations.append(operation)
             key = operation._filter["usage_log_id"]
@@ -266,3 +269,58 @@ def test_reporting_indexes_are_built_after_the_load(tmp_path):
     names = [name for name, _keys, _options in database["usage_logs_pre_20261001"].indexes]
     assert "uq_usage_log_id" in names
     assert "ix_rat_type_usage_start_time" in names
+
+
+def test_unique_index_exists_before_the_first_write(tmp_path):
+    """Without the upsert key every write is a collection scan, so the load is
+    quadratic. The unique index must be created before the first bulk write."""
+    settings = make_settings(tmp_path)
+    cache = DumpCache(settings.cache_dir)
+    cache.directory.mkdir(parents=True)
+    cache.local_path.write_bytes(gzip.compress(DUMP.encode("utf-8")))
+
+    database = FakeDatabase()
+    assert run(settings, FakeStore(b"unused"), cache, database, FakeStateCollection()) == 0
+
+    events = database["usage_logs_pre_20261001"].events
+    first_write = next(index for index, event in enumerate(events) if event[0] == "write")
+    unique_index = next(
+        index for index, event in enumerate(events) if event == ("index", "uq_usage_log_id")
+    )
+    assert unique_index < first_write
+
+
+def test_unique_index_is_the_only_one_created_before_the_load(tmp_path):
+    """The 8 reporting indexes are deferred so inserts do not maintain them."""
+    settings = make_settings(tmp_path)
+    cache = DumpCache(settings.cache_dir)
+    cache.directory.mkdir(parents=True)
+    cache.local_path.write_bytes(gzip.compress(DUMP.encode("utf-8")))
+
+    database = FakeDatabase()
+    assert run(settings, FakeStore(b"unused"), cache, database, FakeStateCollection()) == 0
+
+    events = database["usage_logs_pre_20261001"].events
+    first_write = next(index for index, event in enumerate(events) if event[0] == "write")
+    before = [event[1] for event in events[:first_write] if event[0] == "index"]
+    assert before == ["uq_usage_log_id"]
+
+
+def test_before_mode_creates_every_index_up_front(tmp_path):
+    settings = make_settings(tmp_path, indexes_after_load="before")
+    cache = DumpCache(settings.cache_dir)
+    cache.directory.mkdir(parents=True)
+    cache.local_path.write_bytes(gzip.compress(DUMP.encode("utf-8")))
+
+    database = FakeDatabase()
+    assert run(settings, FakeStore(b"unused"), cache, database, FakeStateCollection()) == 0
+
+    events = database["usage_logs_pre_20261001"].events
+    first_write = next(index for index, event in enumerate(events) if event[0] == "write")
+    before = [event[1] for event in events[:first_write] if event[0] == "index"]
+    assert len(before) == 9
+
+
+def test_unknown_index_mode_is_rejected(tmp_path):
+    with pytest.raises(ValueError, match="indexes_after_load"):
+        make_settings(tmp_path, indexes_after_load="sometimes")
