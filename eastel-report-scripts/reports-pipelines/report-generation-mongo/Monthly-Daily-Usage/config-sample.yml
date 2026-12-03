@@ -1,0 +1,16 @@
+# MongoDB connection settings. Environment variables win over this file:
+#   MONGO_URI, MONGO_DB, MONGO_COLLECTION
+mongo:
+  uri: "mongodb+srv://user:password@cluster.mongodb.net/?retryWrites=true&w=majority&compressors=zlib"
+  database: "eastel-data"
+  # The pre-October usage backup loaded by s3-usage-backup-to-mongo.
+  collection: "usage_logs_pre_20261001"
+
+report:
+  # Month to report, YYYY-MM. Overridable with --month or REPORT_MONTH.
+  month: "2026-09"
+  # Blank = monthly-daily-usage-<month>.csv in the working directory.
+  output_csv: ""
+
+logging:
+  level: "INFO"
