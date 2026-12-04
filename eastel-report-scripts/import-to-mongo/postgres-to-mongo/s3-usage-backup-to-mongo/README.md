@@ -137,6 +137,40 @@ the same function the live sync uses, so the loaded documents are interchangeabl
 with `usage_logs` ones. `sync_metadata.source_table` comes from `load.source_table`
 (default: the table name in the dump, `iot_portal_tb_usage_log_old20260930`).
 
+## Verified production run
+
+The pre-October usage table was loaded into `eastel-data.usage_logs_pre_20261001`
+on 2–3 December 2026.
+
+| | |
+|---|---|
+| Source | `s3://anchor-prod-ap-southeast-5/iot_portal_tb_usage_log._old20260930_bk.sql.gz` (15.6 GiB gzipped, 60 columns) |
+| Target | `eastel-data.usage_logs_pre_20261001` |
+| Rows in dump | 124,907,541 |
+| Documents sent | 124,907,541 (61,069 batches) |
+| `--verify` | `MATCH` — documents in collection: 124,907,541 |
+| Archive coverage | latest `usage_start_time` = **2026-09-30 23:53:40.115** ; no document dated 2026-10-01 or later |
+| Load time | ~36 h at ~790 docs/s (~2,000-doc batches) |
+| Reporting index build | ~12 h 20 min (the 8 query indexes, after the load) |
+
+Things that run cost time, recorded so the next load can be planned:
+
+- **The unique index must exist before the first write.** With
+  `indexes_after_load: after` the loader created no index before writing, so every
+  upsert was a collection scan: throughput fell 521 → 374 → 301 docs/s as the
+  collection grew. Fixed — the unique key is now always created up front.
+- **Batch size is not the lever.** 2,000 and 10,000-document batches both ran at
+  ~900 docs/s on this cluster, so the cost is per document.
+- **The write phase dominates** (60 % write, 20 % build, 16 % parse), and the
+  cluster is remote (~100 ms ping, Atlas `ap-southeast-*` is not where the EC2 box
+  runs). Adding `&compressors=zlib` to the URI helped ~13 %, so the link was not
+  the limit — the Atlas tier was.
+- **Random access grows expensive as the collection grows.** The dump is not
+  ordered by `usage_log_id`, so each upsert seeks randomly in an index that no
+  longer fits in the cluster cache. Per-document write cost went from 0.65 ms at
+  3.7M documents to 18.5 ms at 94M. A future load at this size should use plain
+  inserts with a sequential `_id` and build the unique index afterwards.
+
 ## Things to know
 
 - **Reports query `usage_logs` by name.** They will not see the new collection
